@@ -429,6 +429,16 @@ class CacheUpdate(torch.nn.Module):
     kv_cache.set_cache_runtime_args(cache_kwargs)
 
     for i in range(num_layers):
+      if isinstance(kv_cache.layers[i], base_cache_lib.LiteRTLMConvCacheLayer):
+        # The model outputs the whole next conv state, which replaces the old.
+        # Selected, not passed through: LiteRT never writes an output that is
+        # also an input tensor.
+        kv_cache.layers[i].conv_states = torch.where(
+            valid_mask.any(),
+            kv_slice.layers[i].conv_states,
+            kv_cache.layers[i].conv_states,
+        )
+        continue
       # TODO(weiyiw): Fix for linear attention layers.
       assert hasattr(kv_slice.layers[i], 'keys')
       assert hasattr(kv_slice.layers[i], 'values')

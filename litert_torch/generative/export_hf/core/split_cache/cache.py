@@ -460,6 +460,7 @@ def _unflatten_kvc_t(
           cache_lib.LiteRTLMConvCacheLayer(
               conv_states=values[c_cache_idx],
               batch_size=batch_size,
+              layer_type=layer_type,
           )
       )
       continue
