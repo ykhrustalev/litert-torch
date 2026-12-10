@@ -586,6 +586,102 @@ class PatchTest(googletest.TestCase):
       hook.remove()
     self.assertEqual(queries, [t])
 
+  def test_native_rotate_half_flag_skips_matmul_patch(self):
+    model = Lfm3ForCausalLM()
+    # Default replaces `rotate_half` with `rotate_half_by_matmul` and restores it.
+    with patch.patch_lfm3_model(model, types.SimpleNamespace(split_cache=True)):
+      self.assertIs(rotate_half, patch.rotate_half_by_matmul)
+    self.assertIs(rotate_half, _rotate_half)
+
+    # With lfm3_native_rotate_half=True, `rotate_half` stays untouched.
+    cfg_native = types.SimpleNamespace(
+        split_cache=True,
+        extra_kwargs={"lfm3_native_rotate_half": True},
+    )
+    with patch.patch_lfm3_model(model, cfg_native):
+      self.assertIs(rotate_half, _rotate_half)
+    self.assertIs(rotate_half, _rotate_half)
+
+  def test_native_spread_gate_matches_matmul_and_wires_through_patch(self):
+    torch.manual_seed(0)
+
+    class Lfm3Attention(_Attention):
+      pass
+
+    attn = Lfm3Attention()
+    hidden = torch.randn(1, 5, 64)
+    gate_matmul = patch._spread_gate(attn, hidden, native=False)
+    gate_native = patch._spread_gate(attn, hidden, native=True)
+    torch.testing.assert_close(gate_native, gate_matmul, rtol=0, atol=0)
+
+    # Verify full attention parity for both decode (t=1) and blocked prefill.
+    s, head_dim = 40, 16
+    caches = (torch.randn(1, 2, s, head_dim), torch.randn(1, 2, head_dim, s))
+    for t, q_block in ((1, 26), (32, 0), (32, 16)):
+      with self.subTest(t=t, q_block=q_block):
+        h = torch.randn(1, t, 64)
+        angles = torch.arange(t)[None, :, None] * torch.rand(1, 1, head_dim)
+        mask = attention_mask.SplitAttentionMask(context_size=s)(
+            torch.zeros((1, t), dtype=torch.int32),
+            torch.tensor(10),
+            torch.ones((1, t), dtype=torch.bool),
+        )
+        out_matmul = patch._attention_forward(
+            attn,
+            h,
+            (angles.cos(), angles.sin()),
+            mask,
+            split_cache.LiteRTLMSplitCacheLayer(*caches),
+            query_block_size=q_block,
+            native_spread_gate=False,
+            k_ts_idx=2,
+            v_ts_idx=3,
+        )[0]
+        out_native = patch._attention_forward(
+            attn,
+            h,
+            (angles.cos(), angles.sin()),
+            mask,
+            split_cache.LiteRTLMSplitCacheLayer(*caches),
+            query_block_size=q_block,
+            native_spread_gate=True,
+            k_ts_idx=2,
+            v_ts_idx=3,
+        )[0]
+        torch.testing.assert_close(out_native, out_matmul, rtol=0, atol=0)
+
+    # Verify patch_lfm3_model passes lfm3_native_spread_gate=True into _spread_gate.
+    model = Lfm3ForCausalLM()
+    model.model.layers[0].self_attn = attn
+    cfg = types.SimpleNamespace(
+        split_cache=True,
+        extra_kwargs={
+            "lfm3_native_spread_gate": "true",
+            "lfm3_query_block_size": 0,
+        },
+    )
+    seen_native = []
+    orig_spread = patch._spread_gate
+
+    def spy_spread(mod, x, native=False):
+      seen_native.append(native)
+      return orig_spread(mod, x, native=native)
+
+    h = torch.randn(1, 1, 64)
+    angles = torch.rand(1, 1, head_dim)
+    mask = torch.zeros((1, 1, 1, s + 1))
+    with mock.patch.object(patch, "_spread_gate", side_effect=spy_spread):
+      with patch.patch_lfm3_model(model, cfg):
+        attn(
+            h,
+            (angles.cos(), angles.sin()),
+            mask,
+            split_cache.LiteRTLMSplitCacheLayer(*caches),
+            k_ts_idx=2,
+            v_ts_idx=3,
+        )
+    self.assertEqual(seen_native, [True])
+
   def test_invalid_extra_kwargs_rejected(self):
     model = Lfm3ForCausalLM()
     bad_cases = (
@@ -599,6 +695,8 @@ class PatchTest(googletest.TestCase):
         {"lfm3_ffn_scale": float("inf")},
         {"lfm3_ffn_scale": False},
         {"lfm3_plain_rms_norm": "maybe"},
+        {"lfm3_native_rotate_half": "maybe"},
+        {"lfm3_native_spread_gate": 123},
     )
     for extra in bad_cases:
       with self.subTest(extra=extra):

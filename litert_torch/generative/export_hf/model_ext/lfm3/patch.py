@@ -68,6 +68,8 @@ _MASK_FLOOR = -3e4
 _LM_HEAD_SCALE = 8.0
 _FFN_SCALE = 4.0
 _PLAIN_RMS_NORM = True
+_NATIVE_ROTATE_HALF = False
+_NATIVE_SPREAD_GATE = False
 _PATCHED = "_lfm3_litert_patched"
 
 QUERY_BLOCK_SIZE_FLAG = "lfm3_query_block_size"
@@ -75,6 +77,8 @@ SLIDING_QUERY_BLOCK_SIZE_FLAG = "lfm3_sliding_query_block_size"
 LM_HEAD_SCALE_FLAG = "lfm3_lm_head_scale"
 FFN_SCALE_FLAG = "lfm3_ffn_scale"
 PLAIN_RMS_NORM_FLAG = "lfm3_plain_rms_norm"
+NATIVE_ROTATE_HALF_FLAG = "lfm3_native_rotate_half"
+NATIVE_SPREAD_GATE_FLAG = "lfm3_native_spread_gate"
 
 EXTRA_KWARGS_KEYS = (
     QUERY_BLOCK_SIZE_FLAG,
@@ -82,6 +86,8 @@ EXTRA_KWARGS_KEYS = (
     LM_HEAD_SCALE_FLAG,
     FFN_SCALE_FLAG,
     PLAIN_RMS_NORM_FLAG,
+    NATIVE_ROTATE_HALF_FLAG,
+    NATIVE_SPREAD_GATE_FLAG,
 )
 
 
@@ -147,6 +153,12 @@ def _get_patch_options(export_config):
       "ffn_scale": _parse_pos_float(extra, FFN_SCALE_FLAG, _FFN_SCALE),
       "plain_rms_norm": _parse_bool(
           extra, PLAIN_RMS_NORM_FLAG, _PLAIN_RMS_NORM
+      ),
+      "native_rotate_half": _parse_bool(
+          extra, NATIVE_ROTATE_HALF_FLAG, _NATIVE_ROTATE_HALF
+      ),
+      "native_spread_gate": _parse_bool(
+          extra, NATIVE_SPREAD_GATE_FLAG, _NATIVE_SPREAD_GATE
       ),
   }
 
@@ -231,19 +243,23 @@ def _attention_forward(
     past_key_values=None,
     query_block_size=None,
     sliding_query_block_size=None,
+    native_spread_gate=None,
     **kwargs,
 ):
-  """`Lfm3Attention.forward` with the per-head gate spread by a matmul.
+  """`Lfm3Attention.forward` with optional matmul or native per-head gate.
 
   The HF forward broadcasts the gate `[b, t, heads]` over each head with
-  `unsqueeze(-1)`; the Pixel 11's on-device compiler scrambles that reshape to
-  `[b, t, heads, 1]`. A matmul with a constant 0/1 matrix copies each head's
-  gate to its `head_dim` channels instead.
+  `unsqueeze(-1)`; older on-device compilers scrambled that reshape to
+  `[b, t, heads, 1]`, so by default (`native_spread_gate=False`) a matmul with
+  a constant 0/1 matrix copies each head's gate to its `head_dim` channels.
+  When `native_spread_gate=True`, the gate is broadcast via `unsqueeze`/`expand`.
   """
   if query_block_size is None:
     query_block_size = _QUERY_BLOCK
   if sliding_query_block_size is None:
     sliding_query_block_size = _SLIDING_QUERY_BLOCK
+  if native_spread_gate is None:
+    native_spread_gate = _NATIVE_SPREAD_GATE
   t = hidden_states.shape[1]
   use_query_blocks = (query_block_size > 0 and t > query_block_size) or (
       self.sliding_window is not None
@@ -259,6 +275,7 @@ def _attention_forward(
         past_key_values,
         query_block_size=query_block_size,
         sliding_query_block_size=sliding_query_block_size,
+        native_spread_gate=native_spread_gate,
         **kwargs,
     )
   modeling = sys.modules[type(self).__module__]
@@ -297,18 +314,25 @@ def _attention_forward(
       sliding_window=self.sliding_window,
       **kwargs,
   )
-  gate = _spread_gate(self, hidden_states)
+  gate = _spread_gate(self, hidden_states, native=native_spread_gate)
   attn_output = attn_output.reshape(*input_shape, -1) * gate
   return self.o_proj(attn_output), attn_weights
 
 
-def _spread_gate(self, hidden_states):
+def _spread_gate(self, hidden_states, native: bool = False):
   """The sigmoid gate `[b, t, heads]` copied to each head's channels."""
   heads = self.gate_proj.out_features
+  gate = torch.sigmoid(self.gate_proj(hidden_states))
+  if native:
+    return (
+        gate.unsqueeze(-1)
+        .expand(*hidden_states.shape[:-1], heads, self.head_dim)
+        .reshape(*hidden_states.shape[:-1], -1)
+    )
   spread = np.kron(np.eye(heads), np.ones((1, self.head_dim)))
-  return torch.sigmoid(self.gate_proj(hidden_states)) @ torch.from_numpy(
-      spread.astype(np.float32)
-  ).to(hidden_states.dtype)
+  return gate @ torch.from_numpy(spread.astype(np.float32)).to(
+      hidden_states.dtype
+  )
 
 
 def _query_block_attention_forward(
@@ -319,6 +343,7 @@ def _query_block_attention_forward(
     past_key_values,
     query_block_size=None,
     sliding_query_block_size=None,
+    native_spread_gate=None,
     **kwargs,
 ):
   """`_attention_forward` of a split-cache prefill with query-block tiling.
@@ -336,6 +361,8 @@ def _query_block_attention_forward(
     query_block_size = _QUERY_BLOCK
   if sliding_query_block_size is None:
     sliding_query_block_size = _SLIDING_QUERY_BLOCK
+  if native_spread_gate is None:
+    native_spread_gate = _NATIVE_SPREAD_GATE
   if (kwargs.get("k_ts_idx"), kwargs.get("v_ts_idx")) != (2, 3):
     raise ValueError("lfm3: query blocks need k_ts_idx=2 and v_ts_idx=3.")
   modeling = sys.modules[type(self).__module__]
@@ -387,7 +414,7 @@ def _query_block_attention_forward(
         probs[..., -t:], value
     )
     outputs.append(encoded.reshape(1, heads, b, head_dim).permute(0, 2, 1, 3))
-  gate = _spread_gate(self, hidden_states)
+  gate = _spread_gate(self, hidden_states, native=native_spread_gate)
   attn_output = torch.cat(outputs, dim=1).reshape(1, t, -1) * gate
   return self.o_proj(attn_output), None
 
@@ -509,6 +536,8 @@ def patch_lfm3_model(model, export_config):
   lm_head_scale = opts["lm_head_scale"]
   ffn_scale = opts["ffn_scale"]
   plain_rms_norm = opts["plain_rms_norm"]
+  native_rotate_half = opts["native_rotate_half"]
+  native_spread_gate = opts["native_spread_gate"]
   needs_weight_rescale = split_cache and (
       lm_head_scale != 1.0 or ffn_scale != 1.0
   )
@@ -587,6 +616,7 @@ def patch_lfm3_model(model, export_config):
             module,
             query_block_size=query_block_size,
             sliding_query_block_size=sliding_query_block_size,
+            native_spread_gate=native_spread_gate,
         )
         forwards.append(module)
       elif kind == "Lfm3Model":
@@ -595,7 +625,11 @@ def patch_lfm3_model(model, export_config):
         )
         forwards.append(module)
         modeling = sys.modules[type(module).__module__]
-        if split_cache and modeling.rotate_half is not rotate_half_by_matmul:
+        if (
+            split_cache
+            and not native_rotate_half
+            and modeling.rotate_half is not rotate_half_by_matmul
+        ):
           functions.append((modeling, modeling.rotate_half))
           modeling.rotate_half = rotate_half_by_matmul
     if not any(type(m).__name__ == "Lfm3Model" for m in forwards):
@@ -605,7 +639,9 @@ def patch_lfm3_model(model, export_config):
         f" split_cache={split_cache}, query_block_size={query_block_size},"
         f" sliding_query_block_size={sliding_query_block_size},"
         f" lm_head_scale={lm_head_scale}, ffn_scale={ffn_scale},"
-        f" plain_rms_norm={plain_rms_norm}"
+        f" plain_rms_norm={plain_rms_norm},"
+        f" native_rotate_half={native_rotate_half},"
+        f" native_spread_gate={native_spread_gate}"
     )
     setattr(model, _PATCHED, True)
     yield

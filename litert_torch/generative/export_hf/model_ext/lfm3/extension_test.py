@@ -80,6 +80,8 @@ class Lfm3ExtensionTest(googletest.TestCase):
         "lfm3_lm_head_scale": 1.0,
         "lfm3_ffn_scale": 1.0,
         "lfm3_plain_rms_norm": False,
+        "lfm3_native_rotate_half": True,
+        "lfm3_native_spread_gate": True,
     }
     plan = export.export(
         self._checkpoint(),
