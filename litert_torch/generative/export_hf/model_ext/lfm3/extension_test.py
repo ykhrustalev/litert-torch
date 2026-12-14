@@ -874,6 +874,34 @@ class Lfm3ExtensionTest(
       self.assertEqual(iter_cfg.cache_length, bucket)
       self.assertEqual(iter_cfg.cache_lengths, [bucket])
 
+    # Multi-context split-cache with attention_kv_block_size=2048 across
+    # [1024, 4096, 16384, 32768] clears block size on buckets <= 2048.
+    split_cfg = cfg_cls(
+        model='dummy',
+        split_cache=True,
+        cache_lengths=[1024, 4096, 16384, 32768],
+        attention_kv_block_size=2048,
+        apply_gpu_composites=False,
+    )
+    self.assertEqual(split_cfg.cache_length, 32768)
+    for bucket in split_cfg.cache_lengths:
+      iter_kv_block = (
+          None
+          if bucket <= split_cfg.attention_kv_block_size
+          else split_cfg.attention_kv_block_size
+      )
+      iter_cfg = dataclasses.replace(
+          split_cfg,
+          cache_length=bucket,
+          cache_lengths=[bucket],
+          attention_kv_block_size=iter_kv_block,
+      )
+      self.assertEqual(iter_cfg.cache_length, bucket)
+      self.assertEqual(
+          iter_cfg.attention_kv_block_size,
+          None if bucket <= 2048 else 2048,
+      )
+
 
 if __name__ == '__main__':
   googletest.main()

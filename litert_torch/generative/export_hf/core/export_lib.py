@@ -1090,8 +1090,19 @@ def export_text_prefill_decode_model(
     signatures = []
     assert export_config.cache_lengths is not None
     for cache_len in export_config.cache_lengths:
+      iter_kv_block = (
+          None
+          if (
+              export_config.attention_kv_block_size is not None
+              and cache_len <= export_config.attention_kv_block_size
+          )
+          else export_config.attention_kv_block_size
+      )
       iter_config = dataclasses.replace(
-          export_config, cache_length=cache_len, cache_lengths=[cache_len]
+          export_config,
+          cache_length=cache_len,
+          cache_lengths=[cache_len],
+          attention_kv_block_size=iter_kv_block,
       )
       prefill_module_cls, decode_module_cls = get_prefill_decode_exportable_cls(
           source_model_artifacts.model_config, iter_config
@@ -1778,8 +1789,19 @@ def export_auxiliary_model(
     # Attention Mask and Cache Update (depend on cache_length, export for each)
     assert export_config.cache_lengths is not None
     for cache_len in export_config.cache_lengths:
+      iter_kv_block = (
+          None
+          if (
+              export_config.attention_kv_block_size is not None
+              and cache_len <= export_config.attention_kv_block_size
+          )
+          else export_config.attention_kv_block_size
+      )
       iter_config = dataclasses.replace(
-          export_config, cache_length=cache_len, cache_lengths=[cache_len]
+          export_config,
+          cache_length=cache_len,
+          cache_lengths=[cache_len],
+          attention_kv_block_size=iter_kv_block,
       )
 
       # Attention Mask
