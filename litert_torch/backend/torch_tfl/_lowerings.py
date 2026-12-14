@@ -299,6 +299,18 @@ def _tfl_neg_lowering(
   )
 
 
+@lower(torch.ops.tfl.logistic.default)
+def _tfl_logistic_lowering(
+    lctx: LoweringContext,
+    x: ir.Value,
+) -> ir.Value:
+  return _ir_operation(
+      "tfl.logistic",
+      results=lowering_utils.node_meta_to_ir_types(lctx.node),
+      operands=[x],
+  )
+
+
 @lower(torch.ops.tfl.gelu.default)
 def _tfl_gelu_lowering(
     lctx: LoweringContext,

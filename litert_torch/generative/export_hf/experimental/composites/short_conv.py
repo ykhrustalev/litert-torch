@@ -167,7 +167,11 @@ def short_conv(
   w = _to_channels_last_weight(conv_weight, conv_state.shape[-1])
   _check_conv_state(conv_state, w)
   state_len = conv_state.shape[1]
-  if in_proj_out.shape[1] == 1 and num_valid_tokens is None:
+  if (
+      num_valid_tokens is None
+      and isinstance(in_proj_out.shape[1], int)
+      and in_proj_out.shape[1] == 1
+  ):
     conv_out = conv_input * w[:, state_len : state_len + 1, :]
     for k in range(state_len):
       conv_out = conv_out + conv_state[:, k : k + 1, :] * w[:, k : k + 1, :]

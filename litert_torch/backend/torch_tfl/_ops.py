@@ -115,6 +115,11 @@ def tfl_neg(x: torch.Tensor) -> torch.Tensor:
   return torch.neg(x)
 
 
+@custom_op_with_fake("tfl::logistic")
+def tfl_logistic(x: torch.Tensor) -> torch.Tensor:
+  return torch.sigmoid(x)
+
+
 @custom_op_with_fake("tfl::gelu")
 def tfl_gelu(x: torch.Tensor, approximate: bool = False) -> torch.Tensor:
   gelu_approximate = "tanh" if approximate else "none"

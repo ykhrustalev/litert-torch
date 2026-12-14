@@ -444,6 +444,8 @@ class LiteRTLMCacheLayer(cache_base_lib.LiteRTLMCacheLayerMixin):
       )
       self.keys = kk[0]
       self.values = vv[0]
+      if merged_kwargs.get("ring_buffer_return_updated", False):
+        return self.keys, self.values
     return kk[1], vv[1]
 
   def get_mask_sizes(self, cache_position: torch.Tensor):

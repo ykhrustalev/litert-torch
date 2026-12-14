@@ -215,11 +215,10 @@ class LiteRTExportableModuleForDecoderOnlyLM(ExportableModuleBase):
       # in torch.export, and the LiteRT GPU delegate rejects rank-1 padding.
       pos = input_pos.unsqueeze(0)
       prev = torch.cat(
-          (pos[:, :1], pos),
+          (pos[:, :1] - 1, pos),
           dim=1,
       )[:, :-1]
-      first_row = torch.arange(input_pos.shape[0], device=input_pos.device) == 0
-      valid_mask = (pos > prev) | first_row
+      valid_mask = pos > prev
 
     # Currently we generate the valid mask either from input tokens or position.
     # But we should consider a unified way to do this or leave it to the
@@ -228,7 +227,11 @@ class LiteRTExportableModuleForDecoderOnlyLM(ExportableModuleBase):
       pad_token_id = getattr(text_config, "pad_token_id", 0)
       if pad_token_id is None:
         pad_token_id = 0
-      sliding_valid_mask = tokens != pad_token_id
+      pad_t = torch.tensor(
+          pad_token_id, dtype=tokens.dtype, device=tokens.device
+      )
+      zero_t = torch.tensor(0, dtype=tokens.dtype, device=tokens.device)
+      sliding_valid_mask = torch.maximum(tokens - pad_t, pad_t - tokens) > zero_t
     else:
       sliding_valid_mask = valid_mask
 
@@ -272,7 +275,7 @@ class LiteRTExportableModuleForDecoderOnlyLM(ExportableModuleBase):
           else:
             masks["sliding_attention"] = utils.create_sliding_mask(
                 input_pos.clone().unsqueeze(0),
-                kv_cache.get_max_length(),
+                mask.shape[-1],
                 sliding_window,
                 use_bool_mask=True,
             )
@@ -310,7 +313,7 @@ class LiteRTExportableModuleForDecoderOnlyLM(ExportableModuleBase):
             masks["sliding_attention"] = (
                 utils.create_sliding_mask(
                     input_pos.clone().unsqueeze(0),
-                    kv_cache.get_max_length(),
+                    mask.shape[-1],
                     sliding_window,
                 )
                 + mask
@@ -368,6 +371,13 @@ class LiteRTExportableModuleForDecoderOnlyLM(ExportableModuleBase):
       # Ring buffer cache implementation requires valid mask.
       cache_runtime_args["valid_mask"] = valid_mask
       cache_runtime_args["enable_ring_buffer"] = True
+      if (
+          local_mask is not None
+          and isinstance(local_mask.shape[-1], int)
+          and local_mask.shape[-1]
+          == self.export_config.sliding_window_ring_buffer_size
+      ):
+        cache_runtime_args["ring_buffer_return_updated"] = True
       ret["enable_ring_buffer"] = True
     kv_cache.set_cache_runtime_args(cache_runtime_args)
     if kwargs.get("use_sdpa_composite", False):
@@ -413,6 +423,12 @@ class LiteRTExportableModuleForDecoderOnlyLM(ExportableModuleBase):
           flat_shapes.append(None)
           flat_shapes.append(None)
         elif hasattr(layer, "conv_state") or hasattr(layer, "conv_states"):
+          flat_shapes.append(None)
+        elif (
+            getattr(layer, "is_sliding", False)
+            and export_config.sliding_window_ring_buffer_size is not None
+        ):
+          flat_shapes.append(None)
           flat_shapes.append(None)
         else:
           k_ts_idx = getattr(layer, "k_ts_idx")
@@ -541,6 +557,7 @@ class LiteRTExportableModuleForDecoderOnlyLMPrefill(
         if "local_mask" in inputs:
           dynamic_shapes["local_mask"] = {
               2: export_config.prefill_length_dim,
+              3: ring_buffer_size + export_config.prefill_length_dim,
           }
         dynamic_shapes.update(kv_cache_dynamic_shapes)
         sample_inputs["prefill"] = (inputs, dynamic_shapes)
