@@ -496,6 +496,8 @@ class ExportableModuleConfig:
 
     if not self.cache_lengths:
       self.cache_lengths = [self.cache_length]
+    else:
+      self.cache_length = max(self.cache_lengths)
 
     if self.enable_dynamic_shape and len(self.cache_lengths) > 1:
       raise ValueError(

@@ -111,11 +111,10 @@ def valid_mask_from_positions(position_ids: torch.Tensor) -> torch.Tensor:
     Boolean validity tensor of shape `[batch, seq_len]`.
   """
   pos = position_ids.unsqueeze(0) if position_ids.ndim == 1 else position_ids
-  first = torch.ones_like(pos[..., :1], dtype=torch.bool)
-  if pos.shape[-1] <= 1:
-    return first
-  rest = pos[..., 1:] > pos[..., :-1]
-  return torch.cat([first, rest], dim=-1)
+  if isinstance(pos.shape[-1], int) and pos.shape[-1] <= 1:
+    return torch.ones_like(pos, dtype=torch.bool)
+  prev = torch.cat([pos[..., :1] - 1, pos], dim=-1)[..., :-1]
+  return pos > prev
 
 
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -288,8 +287,9 @@ class Lfm3LiteRTShortConv(nn.Module):
           getattr(cache_layer, 'conv_states', None), torch.Tensor
       )
 
+    is_decode = isinstance(seq_len, int) and seq_len == 1
     resolved_mask: torch.Tensor | None = None
-    if seq_len > 1:
+    if not is_decode:
       if has_litert_conv_cache and position_ids is not None:
         resolved_mask = valid_mask_from_positions(position_ids)
       elif valid_mask is not None:
@@ -325,7 +325,12 @@ class Lfm3LiteRTShortConv(nn.Module):
       )
 
     num_valid_tokens = None
-    if seq_len > 1 and resolved_mask is not None and batch_size == 1:
+    if (
+        not is_decode
+        and resolved_mask is not None
+        and isinstance(batch_size, int)
+        and batch_size == 1
+    ):
       num_valid_tokens = (
           resolved_mask[0].to(torch.float32).sum().to(torch.int32).reshape(1)
       )

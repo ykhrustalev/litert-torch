@@ -16,6 +16,7 @@
 
 from collections.abc import Mapping
 import copy
+import dataclasses
 import json
 import pathlib
 import types
@@ -782,6 +783,96 @@ class Lfm3ExtensionTest(
           torch.testing.assert_close(
               got_logits, expected_logits, atol=1e-5, rtol=1e-5
           )
+
+  def test_valid_mask_from_positions_dynamic_export_no_length_guard(self):
+    # Static edge cases: 1-token decode, 2-token prefill, padded tail.
+    torch.testing.assert_close(
+        lfm3_extension.valid_mask_from_positions(
+            torch.tensor([0], dtype=torch.int32)
+        ),
+        torch.tensor([[True]]),
+    )
+    torch.testing.assert_close(
+        lfm3_extension.valid_mask_from_positions(
+            torch.tensor([0, 1, 2, 0, 0], dtype=torch.int32)
+        ),
+        torch.tensor([[True, True, True, False, False]]),
+    )
+
+    class _MaskModule(nn.Module):
+
+      def forward(self, pos: torch.Tensor) -> torch.Tensor:
+        return lfm3_extension.valid_mask_from_positions(pos)
+
+    seq_dim = torch.export.Dim('seq_len', min=1, max=16)
+    ep = torch.export.export(
+        _MaskModule(),
+        (torch.tensor([0, 1, 2, 0], dtype=torch.int32),),
+        dynamic_shapes={'pos': {0: seq_dim}},
+    )
+    mod = ep.module()
+    torch.testing.assert_close(
+        mod(torch.tensor([5], dtype=torch.int32)),
+        torch.tensor([[True]]),
+    )
+    torch.testing.assert_close(
+        mod(torch.tensor([5, 6], dtype=torch.int32)),
+        torch.tensor([[True, True]]),
+    )
+    torch.testing.assert_close(
+        mod(torch.tensor([5, 6, 0], dtype=torch.int32)),
+        torch.tensor([[True, True, False]]),
+    )
+
+  def test_short_conv_dynamic_seq_export(self):
+    cfg = TinyLfm3Config(conv_L_cache=4, conv_bias=False)
+    ref_conv = Lfm3ShortConv(cfg, layer_idx=0).eval()
+    lrt_conv = lfm3_extension.Lfm3LiteRTShortConv(
+        copy.deepcopy(ref_conv), use_short_conv_composite=False
+    ).eval()
+
+    class _ShortConvWrapper(nn.Module):
+
+      def __init__(self, conv: nn.Module):
+        super().__init__()
+        self.conv = conv
+
+      def forward(
+          self, hidden_states: torch.Tensor, position_ids: torch.Tensor
+      ) -> torch.Tensor:
+        return self.conv(hidden_states, position_ids=position_ids)
+
+    seq_dim = torch.export.Dim('seq_len', min=2, max=16)
+    ep = torch.export.export(
+        _ShortConvWrapper(lrt_conv),
+        (
+            torch.randn(1, 4, cfg.hidden_size),
+            torch.arange(4, dtype=torch.int32),
+        ),
+        dynamic_shapes={'hidden_states': {1: seq_dim}, 'position_ids': {0: seq_dim}},
+    )
+    mod = ep.module()
+    x2 = torch.randn(1, 2, cfg.hidden_size)
+    pos2 = torch.tensor([0, 1], dtype=torch.int32)
+    with torch.no_grad():
+      torch.testing.assert_close(
+          mod(x2, pos2), ref_conv(x2), atol=1e-4, rtol=1e-4
+      )
+
+  def test_multi_context_export_config_preserves_per_bucket_cache_length(self):
+    cfg_cls = ext_testing.exportable_module_config.ExportableModuleConfig
+    export_cfg = cfg_cls(
+        model='dummy',
+        cache_lengths=[1024, 2048, 4096],
+        apply_gpu_composites=False,
+    )
+    self.assertEqual(export_cfg.cache_length, 4096)
+    for bucket in export_cfg.cache_lengths:
+      iter_cfg = dataclasses.replace(
+          export_cfg, cache_length=bucket, cache_lengths=[bucket]
+      )
+      self.assertEqual(iter_cfg.cache_length, bucket)
+      self.assertEqual(iter_cfg.cache_lengths, [bucket])
 
 
 if __name__ == '__main__':

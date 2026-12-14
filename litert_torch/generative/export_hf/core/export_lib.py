@@ -1090,7 +1090,9 @@ def export_text_prefill_decode_model(
     signatures = []
     assert export_config.cache_lengths is not None
     for cache_len in export_config.cache_lengths:
-      iter_config = dataclasses.replace(export_config, cache_length=cache_len)
+      iter_config = dataclasses.replace(
+          export_config, cache_length=cache_len, cache_lengths=[cache_len]
+      )
       prefill_module_cls, decode_module_cls = get_prefill_decode_exportable_cls(
           source_model_artifacts.model_config, iter_config
       )
@@ -1776,7 +1778,9 @@ def export_auxiliary_model(
     # Attention Mask and Cache Update (depend on cache_length, export for each)
     assert export_config.cache_lengths is not None
     for cache_len in export_config.cache_lengths:
-      iter_config = dataclasses.replace(export_config, cache_length=cache_len)
+      iter_config = dataclasses.replace(
+          export_config, cache_length=cache_len, cache_lengths=[cache_len]
+      )
 
       # Attention Mask
       sliding_window_sizes = [
